@@ -1,5 +1,5 @@
 > 體系版本：SV15
-> 生成時間：2026-11-17 07:56:34 (HKT)
+> 生成時間：2026-12-06 22:20:52 (HKT)
 
 # 專案全程式碼包：AI-WA-FS
 
@@ -3947,11 +3947,19 @@ W: ai-wa-fs-002
         <!-- 1. 收入紀錄 -->
         <el-tab-pane label="收入紀錄" name="income">
           <div class="tab-content">
+            <div class="tool-bar">
+              <el-select v-model="incomeSort" size="small" style="width: 160px">
+                <el-option label="輸入時間 (新➜舊)" value="time_desc" />
+                <el-option label="輸入時間 (舊➜新)" value="time_asc" />
+                <el-option label="金額 (高➜低)" value="amount_desc" />
+                <el-option label="金額 (低➜高)" value="amount_asc" />
+              </el-select>
+            </div>
             <div v-if="rawIncomes.length === 0" class="empty-state">
               <el-empty description="尚無任何收入紀錄" :image-size="80" />
             </div>
             <div v-else class="table-wrapper">
-              <el-table :data="rawIncomes" style="width: 100%; min-width: 600px;" stripe>
+              <el-table :data="sortedIncomes" style="width: 100%; min-width: 600px;" stripe>
                 <el-table-column prop="year_month" label="月份" width="100" sortable />
                 <el-table-column prop="created_at" label="輸入日期" width="120">
                   <template #default="scope">
@@ -3980,6 +3988,12 @@ W: ai-wa-fs-002
         <el-tab-pane label="支出事項" name="expense">
           <div class="tab-content">
             <div class="tool-bar">
+              <el-select v-model="expenseSort" size="small" style="width: 160px; margin-right: 10px;">
+                <el-option label="輸入時間 (新➜舊)" value="time_desc" />
+                <el-option label="輸入時間 (舊➜新)" value="time_asc" />
+                <el-option label="金額 (高➜低)" value="amount_desc" />
+                <el-option label="金額 (低➜高)" value="amount_asc" />
+              </el-select>
               <el-button type="warning" plain icon="MagicStick" :loading="importing" @click="importDialogVisible = true">
                 一鍵匯入固定支出
               </el-button>
@@ -3988,7 +4002,7 @@ W: ai-wa-fs-002
               <el-empty description="尚無任何支出紀錄" :image-size="80" />
             </div>
             <div v-else class="table-wrapper">
-              <el-table :data="rawExpenses" style="width: 100%; min-width: 700px;" stripe>
+              <el-table :data="sortedExpenses" style="width: 100%; min-width: 700px;" stripe>
                 <el-table-column prop="year_month" label="月份" width="100" sortable />
                 <el-table-column prop="created_at" label="輸入日期" width="120">
                   <template #default="scope">
@@ -4282,6 +4296,10 @@ const policies = ref([])
 const members = ref([])
 const categories = ref([])
 
+// 排序狀態
+const incomeSort = ref('time_desc')
+const expenseSort = ref('time_desc')
+
 // 勾選與折疊狀態
 const selectedItems = ref([])
 const checkAll = ref(false)
@@ -4308,11 +4326,35 @@ const dialogTitle = computed(() => {
   return isEdit.value ? `編輯${typeName}` : `新增${typeName}`
 })
 
-// 🆕 格式化輸入日期
+// 格式化輸入日期
 const formatDate = (datetime) => {
   if (!datetime) return '-'
   return datetime.split('T')[0]
 }
+
+// 排序後的收入紀錄
+const sortedIncomes = computed(() => {
+  const list = [...rawIncomes.value]
+  return list.sort((a, b) => {
+    if (incomeSort.value === 'time_desc') return new Date(b.created_at) - new Date(a.created_at)
+    if (incomeSort.value === 'time_asc') return new Date(a.created_at) - new Date(b.created_at)
+    if (incomeSort.value === 'amount_desc') return Number(b.amount) - Number(a.amount)
+    if (incomeSort.value === 'amount_asc') return Number(a.amount) - Number(b.amount)
+    return 0
+  })
+})
+
+// 排序後的支出紀錄
+const sortedExpenses = computed(() => {
+  const list = [...rawExpenses.value]
+  return list.sort((a, b) => {
+    if (expenseSort.value === 'time_desc') return new Date(b.created_at) - new Date(a.created_at)
+    if (expenseSort.value === 'time_asc') return new Date(a.created_at) - new Date(b.created_at)
+    if (expenseSort.value === 'amount_desc') return Number(b.amount) - Number(a.amount)
+    if (expenseSort.value === 'amount_asc') return Number(a.amount) - Number(b.amount)
+    return 0
+  })
+})
 
 // 計算期數
 const getPeriodNumber = (startDateStr, targetYearMonth) => {
@@ -4523,9 +4565,67 @@ const submitReconcile = async () => {
   }
 }
 
+// 🆕 自動補齊所有保單的歷史與當月繳費紀錄
+const autoSyncInsurance = async () => {
+  try {
+    const [polRes, ipRes] = await Promise.all([
+      supabase.from('insurance_policies').select('*'),
+      supabase.from('insurance_payments').select('policy_id, year_month')
+    ])
+    
+    if (polRes.error || !polRes.data) return
+
+    const policiesList = polRes.data
+    const existingPayments = ipRes.data || []
+    
+    // 建立一個 Set 來快速查找現有紀錄
+    const existingSet = new Set(existingPayments.map(p => `${p.policy_id}_${p.year_month}`))
+    
+    const toInsert = []
+    const now = new Date()
+    const end = new Date(now.getFullYear(), now.getMonth(), 1)
+
+    policiesList.forEach(p => {
+      if (!p.start_date) return
+      const start = new Date(p.start_date)
+      let current = new Date(start.getFullYear(), start.getMonth(), 1)
+      const maxPeriods = p.total_years * 12
+      let count = 0
+
+      while (current <= end && count < maxPeriods) {
+        const yyyy = current.getFullYear()
+        const mm = String(current.getMonth() + 1).padStart(2, '0')
+        const ym = `${yyyy}-${mm}`
+        
+        if (!existingSet.has(`${p.id}_${ym}`)) {
+          toInsert.push({
+            policy_id: p.id,
+            year_month: ym,
+            status: '未轉'
+          })
+        }
+        
+        current.setMonth(current.getMonth() + 1)
+        count++
+      }
+    })
+
+    if (toInsert.length > 0) {
+      const { error } = await supabase.from('insurance_payments').insert(toInsert)
+      if (error) console.error('自動補齊保險待辦失敗', error)
+      else console.log(`自動補齊了 ${toInsert.length} 筆保險待辦`)
+    }
+  } catch (err) {
+    console.error('自動補齊保險邏輯錯誤', err)
+  }
+}
+
 const fetchData = async () => {
   loading.value = true
   try {
+    // 🆕 在抓取資料前，先自動補齊保險待辦
+    await autoSyncInsurance()
+
     const [incRes, expRes, ipRes, polRes, mRes, cRes, balRes] = await Promise.all([
       supabase.from('incomes').select('*').order('year_month', { ascending: false }),
       supabase.from('expenses').select('*').order('year_month', { ascending: false }),
@@ -4744,7 +4844,7 @@ onMounted(() => fetchData())
 
 .main-card { border-radius: 20px; border: none; overflow: hidden; }
 .tab-content { padding-top: 10px; }
-.tool-bar { margin-bottom: 16px; display: flex; justify-content: flex-end; }
+.tool-bar { margin-bottom: 16px; display: flex; justify-content: flex-end; align-items: center; gap: 10px; }
 
 /* 表格與折疊樣式 */
 .table-wrapper { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
@@ -4789,7 +4889,7 @@ onMounted(() => fetchData())
 
 <!-- ═══ EOF ═══
 F: AI-WA-FS/src/views/SettlementView.vue
-V: 1794005000
+V: 1794012000
 W: ai-wa-fs-002
 ═══ -->~~~
 
